@@ -12,6 +12,16 @@
 日期：2026-04-30
 """
 
+from managers.base_manager import (
+    BaseManager,
+    PermissionError,
+    DatabaseError,
+    ValidationError,
+    requires_user,
+    requires_editor,
+    requires_admin,
+    requires_superadmin
+)
 from managers.book_manager import BookManager, ImportResult, ImportStatistics
 from managers.category_manager import CategoryManager
 from managers.tag_manager import TagManager
@@ -23,6 +33,14 @@ from managers.stats_manager import StatsManager
 from managers.auth_manager import AuthManager, PermissionRequiredError
 
 __all__ = [
+    "BaseManager",
+    "PermissionError",
+    "DatabaseError",
+    "ValidationError",
+    "requires_user",
+    "requires_editor",
+    "requires_admin",
+    "requires_superadmin",
     "BookManager",
     "ImportResult",
     "ImportStatistics",

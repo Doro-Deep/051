@@ -103,6 +103,77 @@ class Config:
     # 检索高亮上下文长度
     HIGHLIGHT_CONTEXT = 50
     
+    # ========== 分页配置 ==========
+    # 默认分页大小
+    DEFAULT_PAGE_SIZE = 10
+    
+    # 书籍列表分页大小
+    BOOK_LIST_PAGE_SIZE = 10
+    
+    # 分类列表分页大小
+    CATEGORY_LIST_PAGE_SIZE = 20
+    
+    # 标签列表分页大小
+    TAG_LIST_PAGE_SIZE = 20
+    
+    # 用户列表分页大小
+    USER_LIST_PAGE_SIZE = 20
+    
+    # 阅读历史分页大小
+    READING_HISTORY_PAGE_SIZE = 10
+    
+    # 收藏列表分页大小
+    FAVORITE_LIST_PAGE_SIZE = 20
+    
+    # 归档列表分页大小
+    ARCHIVE_LIST_PAGE_SIZE = 20
+    
+    # ========== 显示配置 ==========
+    # 热门标签显示数量
+    POPULAR_TAGS_LIMIT = 10
+    
+    # 最近阅读显示数量
+    RECENT_READING_LIMIT = 10
+    
+    # 最近导入书籍显示数量
+    RECENT_BOOKS_LIMIT = 10
+    
+    # 导入趋势统计天数
+    IMPORT_TREND_DAYS = 7
+    
+    # 标签云最大数量
+    TAG_CLOUD_MAX_COUNT = 50
+    
+    # ========== 导入配置 ==========
+    # 导入时是否自动复制文件
+    AUTO_COPY_FILE_ON_IMPORT = True
+    
+    # 导入时是否自动跳过重复
+    AUTO_SKIP_DUPLICATE = True
+    
+    # 导入时是否自动创建分类
+    AUTO_CREATE_CATEGORY = False
+    
+    # ========== 密码配置 ==========
+    # 密码最小长度
+    PASSWORD_MIN_LENGTH = 6
+    
+    # 密码是否需要包含字母
+    PASSWORD_REQUIRE_LETTER = False
+    
+    # 密码是否需要包含数字
+    PASSWORD_REQUIRE_DIGIT = False
+    
+    # ========== 日志配置 ==========
+    # 日志级别
+    LOG_LEVEL = "INFO"
+    
+    # 是否启用数据库操作日志
+    LOG_DB_OPERATIONS = True
+    
+    # 是否记录错误详情
+    LOG_ERROR_DETAILS = True
+    
     # ========== 阅读进度配置 ==========
     # 自动保存阅读进度的间隔（秒）
     AUTO_SAVE_INTERVAL = 30

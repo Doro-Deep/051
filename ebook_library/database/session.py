@@ -196,6 +196,20 @@ def get_session():
     return _db_manager.get_session()
 
 
+def get_session_factory():
+    """
+    获取会话工厂函数
+    
+    返回:
+        一个函数，调用时返回新的Session对象
+    """
+    # 确保引擎已初始化
+    if not _db_manager._initialized:
+        _db_manager.init_engine()
+    
+    return _db_manager.Session
+
+
 @contextmanager
 def session_scope():
     """

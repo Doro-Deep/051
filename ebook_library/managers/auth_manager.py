@@ -18,6 +18,11 @@
     - ADMIN (30): 管理员，可管理用户、系统配置
     - SUPERADMIN (99): 超级管理员，拥有所有权限
 
+重构说明：
+    - 继承BaseManager，统一会话管理
+    - 添加权限检查装饰器
+    - 添加统一异常处理
+
 作者：电子书管理系统开发团队
 日期：2026-04-30
 """
@@ -25,10 +30,20 @@
 from datetime import datetime
 from typing import Optional, List, Dict, Any
 from sqlalchemy.orm import Session
-from sqlalchemy import or_
+from sqlalchemy import or_, func
 
 from config import config
 from database.models import User
+from managers.base_manager import (
+    BaseManager,
+    PermissionError,
+    DatabaseError,
+    ValidationError,
+    requires_user,
+    requires_editor,
+    requires_admin,
+    requires_superadmin
+)
 
 
 class PermissionRequiredError(Exception):
@@ -36,6 +51,7 @@ class PermissionRequiredError(Exception):
     权限不足异常
     
     当用户尝试执行没有权限的操作时抛出。
+    保留旧异常类用于向后兼容。
     """
     
     def __init__(self, message: str = "权限不足", required_level: int = 0,
@@ -46,15 +62,15 @@ class PermissionRequiredError(Exception):
         super().__init__(self.message)
 
 
-class AuthManager:
+class AuthManager(BaseManager):
     """
     权限管理器类
     
     负责用户认证、权限检查和用户管理。
     
     属性:
-        session: 数据库会话
-        current_user: 当前登录用户
+        _session_factory: 会话工厂函数
+        _current_user: 当前登录用户
     """
     
     # 权限级别常量（与config.py中保持一致）
@@ -64,15 +80,14 @@ class AuthManager:
     PERMISSION_ADMIN = 30
     PERMISSION_SUPERADMIN = 99
     
-    def __init__(self, session: Session):
+    def __init__(self, session_factory):
         """
         初始化权限管理器
         
         参数:
-            session: SQLAlchemy数据库会话
+            session_factory: 会话工厂函数
         """
-        self.session = session
-        self.current_user: Optional[User] = None
+        super().__init__(session_factory, current_user=None)
     
     # ========== 用户认证 ==========
     
@@ -89,36 +104,44 @@ class AuthManager:
         返回:
             布尔值，表示登录是否成功
         """
-        if not username or not password:
+        try:
+            self.validate_required(username, "用户名")
+            self.validate_required(password, "密码")
+            
+            with self.get_session() as session:
+                user = session.query(User).filter(
+                    or_(
+                        User.username == username,
+                        User.email == username
+                    )
+                ).first()
+                
+                if not user:
+                    self.log_warning(f"登录失败: 用户不存在 - {username}")
+                    return False
+                
+                if not user.check_password(password):
+                    self.log_warning(f"登录失败: 密码错误 - {username}")
+                    return False
+                
+                if not user.is_active:
+                    self.log_warning(f"登录失败: 账户已禁用 - {username}")
+                    return False
+                
+                user.last_login = datetime.now()
+                session.flush()
+                session.expunge(user)
+                
+                self._current_user = user
+                self.log_info(f"用户登录成功: {username} (ID: {user.id})")
+                return True
+                
+        except ValidationError as e:
+            self.log_warning(f"登录验证失败: {e.message}")
             return False
-        
-        # 查询用户
-        user = self.session.query(User).filter(
-            or_(
-                User.username == username,
-                User.email == username  # 支持用邮箱登录
-            )
-        ).first()
-        
-        if not user:
+        except Exception as e:
+            self.log_error("登录异常", e)
             return False
-        
-        # 检查密码
-        if not user.check_password(password):
-            return False
-        
-        # 检查账户是否激活
-        if not user.is_active:
-            return False
-        
-        # 更新最后登录时间
-        user.last_login = datetime.now()
-        self.session.commit()
-        
-        # 设置当前用户
-        self.current_user = user
-        
-        return True
     
     def logout(self):
         """
@@ -126,7 +149,9 @@ class AuthManager:
         
         清除当前用户信息。
         """
-        self.current_user = None
+        if self._current_user:
+            self.log_info(f"用户登出: {self._current_user.username}")
+        self._current_user = None
     
     def is_logged_in(self) -> bool:
         """
@@ -135,9 +160,9 @@ class AuthManager:
         返回:
             布尔值
         """
-        return self.current_user is not None
+        return self._current_user is not None
     
-    # ========== 权限检查 ==========
+    # ========== 权限检查（增强版） ==========
     
     def has_permission(self, required_level: int, user: User = None) -> bool:
         """
@@ -150,32 +175,28 @@ class AuthManager:
         返回:
             布尔值
         """
-        check_user = user or self.current_user
+        check_user = user or self._current_user
         
-        if not check_user:
-            # 未登录用户只有访客权限
+        if check_user is None:
             return required_level <= self.PERMISSION_GUEST
         
         return check_user.permission_level >= required_level
     
-    def require_permission(self, required_level: int, user: User = None) -> bool:
+    def require_permission(self, required_level: int, user: User = None):
         """
         要求用户拥有指定权限（权限不足时抛出异常）
         
         参数:
             required_level: 需要的权限级别
-            user: 要检查的用户
-            
-        返回:
-            布尔值（总是返回True，否则抛出异常）
+            user: 要检查的用户（None表示当前登录用户）
             
         抛出:
             PermissionRequiredError: 权限不足时
         """
-        check_user = user or self.current_user
-        user_level = check_user.permission_level if check_user else 0
-        
         if not self.has_permission(required_level, user):
+            check_user = user or self._current_user
+            user_level = check_user.permission_level if check_user else 0
+            
             required_name = config.get_permission_name(required_level)
             user_name = config.get_permission_name(user_level)
             
@@ -184,126 +205,103 @@ class AuthManager:
                 required_level=required_level,
                 user_level=user_level
             )
-        
-        return True
     
-    def is_guest(self, user: User = None) -> bool:
-        """检查是否为访客"""
-        check_user = user or self.current_user
-        if not check_user:
-            return True
-        return check_user.permission_level <= self.PERMISSION_GUEST
-    
-    def is_user(self, user: User = None) -> bool:
-        """检查是否为普通用户或更高权限"""
-        return self.has_permission(self.PERMISSION_USER, user)
-    
-    def is_editor(self, user: User = None) -> bool:
-        """检查是否为编辑或更高权限"""
-        return self.has_permission(self.PERMISSION_EDITOR, user)
-    
-    def is_admin(self, user: User = None) -> bool:
-        """检查是否为管理员或更高权限"""
-        return self.has_permission(self.PERMISSION_ADMIN, user)
-    
-    def is_superadmin(self, user: User = None) -> bool:
-        """检查是否为超级管理员"""
-        check_user = user or self.current_user
-        if not check_user:
-            return False
-        return check_user.permission_level >= self.PERMISSION_SUPERADMIN
-    
-    def get_permission_name(self, level: int) -> str:
+    def get_current_permission_level(self) -> int:
         """
-        获取权限级别名称
+        获取当前用户的权限级别
+        
+        返回:
+            权限级别数值（访客返回0）
+        """
+        if self._current_user is None:
+            return self.PERMISSION_GUEST
+        return self._current_user.permission_level
+    
+    def get_permission_name(self, level: int = None) -> str:
+        """
+        获取权限级别对应的名称
         
         参数:
-            level: 权限级别数值
+            level: 权限级别（None表示当前用户）
             
         返回:
             权限名称字符串
         """
+        if level is None:
+            level = self.get_current_permission_level()
         return config.get_permission_name(level)
-    
-    def get_all_permission_levels(self) -> Dict[int, str]:
-        """
-        获取所有权限级别
-        
-        返回:
-            字典，键为级别数值，值为名称
-        """
-        return config.PERMISSION_NAMES.copy()
     
     # ========== 用户管理 ==========
     
+    @requires_admin
     def create_user(self, username: str, password: str, email: str = None,
-                    nickname: str = None, permission_level: int = PERMISSION_USER,
-                    is_active: bool = True, created_by: User = None) -> Optional[User]:
+                    permission_level: int = None, is_active: bool = True) -> Optional[User]:
         """
         创建新用户
         
+        需要管理员权限。
+        
         参数:
-            username: 用户名（唯一）
+            username: 用户名
             password: 密码
-            email: 邮箱（可选，唯一）
-            nickname: 昵称（可选）
+            email: 邮箱
             permission_level: 权限级别
             is_active: 是否激活
-            created_by: 创建者（用于权限检查）
             
         返回:
             创建的User对象，失败返回None
         """
-        # 权限检查：只有管理员可以创建用户
-        if created_by:
-            self.require_permission(self.PERMISSION_ADMIN, created_by)
-        elif self.current_user:
-            self.require_permission(self.PERMISSION_ADMIN)
-        
-        # 验证用户名
-        if not username or not username.strip():
+        try:
+            self.validate_required(username, "用户名")
+            self.validate_required(password, "密码")
+            
+            if len(password) < config.PASSWORD_MIN_LENGTH:
+                raise ValidationError(
+                    f"密码长度不能少于 {config.PASSWORD_MIN_LENGTH} 个字符",
+                    field="密码"
+                )
+            
+            if permission_level is None:
+                permission_level = self.PERMISSION_USER
+            
+            if self._current_user and permission_level >= self._current_user.permission_level:
+                raise ValidationError(
+                    "不能创建权限级别等于或高于自己的用户",
+                    field="权限级别"
+                )
+            
+            with self.get_session() as session:
+                existing = session.query(User).filter(
+                    or_(User.username == username, User.email == email)
+                ).first()
+                
+                if existing:
+                    if existing.username == username:
+                        raise ValidationError(f"用户名 '{username}' 已存在", field="用户名")
+                    if existing.email == email and email:
+                        raise ValidationError(f"邮箱 '{email}' 已被使用", field="邮箱")
+                
+                user = User(
+                    username=username,
+                    email=email,
+                    permission_level=permission_level,
+                    is_active=is_active
+                )
+                user.set_password(password)
+                
+                session.add(user)
+                session.flush()
+                session.expunge(user)
+                
+                self.log_info(f"用户已创建: {username} (ID: {user.id})")
+                return user
+                
+        except ValidationError as e:
+            self.log_warning(f"创建用户失败: {e.message}")
             return None
-        
-        username = username.strip()
-        
-        # 检查用户名是否已存在
-        existing = self.session.query(User).filter_by(username=username).first()
-        if existing:
+        except Exception as e:
+            self.log_error("创建用户异常", e)
             return None
-        
-        # 检查邮箱是否已存在（如果提供了邮箱）
-        if email:
-            email = email.strip()
-            existing_email = self.session.query(User).filter_by(email=email).first()
-            if existing_email:
-                return None
-        
-        # 验证密码强度
-        if not self._validate_password_strength(password):
-            return None
-        
-        # 验证权限级别（创建者的权限必须高于新用户）
-        if created_by:
-            if permission_level >= created_by.permission_level:
-                return None
-        elif self.current_user:
-            if permission_level >= self.current_user.permission_level:
-                return None
-        
-        # 创建用户
-        user = User(
-            username=username,
-            email=email,
-            nickname=nickname or username,
-            permission_level=permission_level,
-            is_active=is_active
-        )
-        user.set_password(password)
-        
-        self.session.add(user)
-        self.session.commit()
-        
-        return user
     
     def get_user_by_id(self, user_id: int) -> Optional[User]:
         """
@@ -315,7 +313,15 @@ class AuthManager:
         返回:
             User对象，如果不存在返回None
         """
-        return self.session.query(User).filter_by(id=user_id).first()
+        try:
+            with self.get_session() as session:
+                user = session.query(User).filter_by(id=user_id).first()
+                if user:
+                    session.expunge(user)
+                return user
+        except Exception as e:
+            self.log_error(f"获取用户失败: ID={user_id}", e)
+            return None
     
     def get_user_by_username(self, username: str) -> Optional[User]:
         """
@@ -327,345 +333,276 @@ class AuthManager:
         返回:
             User对象，如果不存在返回None
         """
-        return self.session.query(User).filter_by(username=username).first()
+        try:
+            with self.get_session() as session:
+                user = session.query(User).filter_by(username=username).first()
+                if user:
+                    session.expunge(user)
+                return user
+        except Exception as e:
+            self.log_error(f"获取用户失败: username={username}", e)
+            return None
     
-    def get_user_by_email(self, email: str) -> Optional[User]:
+    @requires_admin
+    def get_all_users(self, page: int = 1, page_size: int = None) -> Tuple[List[User], int]:
         """
-        按邮箱获取用户
+        获取所有用户（分页）
+        
+        需要管理员权限。
         
         参数:
-            email: 邮箱
+            page: 页码
+            page_size: 每页大小
             
         返回:
-            User对象，如果不存在返回None
+            (用户列表, 总记录数)
         """
-        return self.session.query(User).filter_by(email=email).first()
+        if page_size is None:
+            page_size = config.USER_LIST_PAGE_SIZE
+        
+        try:
+            with self.get_session() as session:
+                query = session.query(User)
+                
+                total = query.count()
+                
+                offset = (page - 1) * page_size
+                users = query.order_by(
+                    User.permission_level.desc(),
+                    User.created_at.desc()
+                ).offset(offset).limit(page_size).all()
+                
+                for user in users:
+                    session.expunge(user)
+                
+                return users, total
+                
+        except Exception as e:
+            self.log_error("获取用户列表失败", e)
+            return [], 0
     
-    def get_all_users(self, include_inactive: bool = False) -> List[User]:
-        """
-        获取所有用户
-        
-        参数:
-            include_inactive: 是否包含未激活用户
-            
-        返回:
-            User对象列表
-        """
-        query = self.session.query(User)
-        
-        if not include_inactive:
-            query = query.filter_by(is_active=True)
-        
-        return query.order_by(User.created_at.desc()).all()
-    
-    def update_user(self, user_id: int, updated_by: User = None, **kwargs) -> bool:
+    @requires_admin
+    def update_user(self, user_id: int, **kwargs) -> bool:
         """
         更新用户信息
         
+        需要管理员权限。
+        
         参数:
             user_id: 用户ID
-            updated_by: 更新者（用于权限检查）
             **kwargs: 要更新的字段和值
             
         返回:
             布尔值，表示是否成功
         """
-        user = self.get_user_by_id(user_id)
-        if not user:
-            return False
-        
-        # 权限检查
-        if updated_by or self.current_user:
-            # 检查是否是更新自己的信息
-            is_self_update = (
-                (updated_by and updated_by.id == user_id) or
-                (self.current_user and self.current_user.id == user_id)
-            )
+        try:
+            allowed_fields = [
+                'username', 'email', 'is_active', 'permission_level'
+            ]
             
-            if not is_self_update:
-                # 更新他人信息需要管理员权限
-                if updated_by:
-                    self.require_permission(self.PERMISSION_ADMIN, updated_by)
-                elif self.current_user:
-                    self.require_permission(self.PERMISSION_ADMIN)
-        
-        # 允许更新的字段
-        allowed_fields = ['nickname', 'email', 'avatar', 'is_active']
-        
-        # 权限级别只能由管理员修改，且不能高于自己的权限
-        if 'permission_level' in kwargs:
-            new_level = kwargs['permission_level']
-            
-            # 检查修改者权限
-            modifier = updated_by or self.current_user
-            if modifier:
-                if new_level >= modifier.permission_level:
-                    # 不能将用户权限提升到等于或高于自己
-                    del kwargs['permission_level']
-                else:
-                    allowed_fields.append('permission_level')
-            else:
-                # 没有登录用户，不允许修改权限
-                del kwargs['permission_level']
-        
-        # 执行更新
-        for key, value in kwargs.items():
-            if key in allowed_fields:
-                # 特殊处理：检查邮箱唯一性
-                if key == 'email' and value:
-                    value = value.strip()
-                    existing = self.session.query(User).filter(
-                        User.email == value,
+            with self.get_session() as session:
+                user = session.query(User).filter_by(id=user_id).first()
+                if not user:
+                    self.log_warning(f"更新用户失败: 用户不存在 ID={user_id}")
+                    return False
+                
+                if self._current_user:
+                    if user.id == self._current_user.id and 'permission_level' in kwargs:
+                        raise ValidationError("不能修改自己的权限级别", field="权限级别")
+                    
+                    if 'permission_level' in kwargs:
+                        new_level = kwargs['permission_level']
+                        if new_level >= self._current_user.permission_level:
+                            raise ValidationError(
+                                "不能将用户权限提升到等于或高于自己的级别",
+                                field="权限级别"
+                            )
+                
+                new_username = kwargs.get('username')
+                if new_username and 'username' in kwargs:
+                    existing = session.query(User).filter(
+                        User.username == new_username,
                         User.id != user_id
                     ).first()
                     if existing:
-                        continue
+                        raise ValidationError(f"用户名 '{new_username}' 已存在", field="用户名")
                 
-                setattr(user, key, value)
-        
-        user.updated_at = datetime.now()
-        self.session.commit()
-        
-        return True
+                new_email = kwargs.get('email')
+                if new_email and 'email' in kwargs:
+                    existing = session.query(User).filter(
+                        User.email == new_email,
+                        User.id != user_id
+                    ).first()
+                    if existing:
+                        raise ValidationError(f"邮箱 '{new_email}' 已被使用", field="邮箱")
+                
+                for key, value in kwargs.items():
+                    if key in allowed_fields:
+                        setattr(user, key, value)
+                
+                user.updated_at = datetime.now()
+                self.log_info(f"用户已更新: ID={user_id}")
+                return True
+                
+        except ValidationError as e:
+            self.log_warning(f"更新用户失败: {e.message}")
+            return False
+        except Exception as e:
+            self.log_error(f"更新用户失败: ID={user_id}", e)
+            return False
     
-    def change_password(self, user_id: int, old_password: str, new_password: str,
-                        changed_by: User = None) -> bool:
+    def update_password(self, user_id: int, old_password: str, new_password: str) -> bool:
         """
-        修改密码
+        更新用户密码
+        
+        普通用户可以修改自己的密码，管理员可以修改任何人的密码（不需要旧密码）。
         
         参数:
             user_id: 用户ID
-            old_password: 旧密码（验证用）
+            old_password: 旧密码（管理员修改时可忽略）
             new_password: 新密码
-            changed_by: 修改者（管理员可以不验证旧密码）
             
         返回:
             布尔值，表示是否成功
         """
-        user = self.get_user_by_id(user_id)
-        if not user:
-            return False
-        
-        # 权限检查
-        modifier = changed_by or self.current_user
-        is_admin = modifier and (
-            modifier.permission_level >= self.PERMISSION_ADMIN or
-            modifier.id == user_id
-        )
-        
-        if not is_admin:
-            return False
-        
-        # 管理员修改他人密码可以不验证旧密码
-        is_self = modifier and modifier.id == user_id
-        is_admin_modifying_other = modifier and modifier.id != user_id and modifier.permission_level >= self.PERMISSION_ADMIN
-        
-        if is_self:
-            # 修改自己的密码需要验证旧密码
-            if not user.check_password(old_password):
-                return False
-        elif not is_admin_modifying_other:
-            return False
-        
-        # 验证新密码强度
-        if not self._validate_password_strength(new_password):
-            return False
-        
-        # 设置新密码
-        user.set_password(new_password)
-        user.updated_at = datetime.now()
-        self.session.commit()
-        
-        return True
-    
-    def reset_password(self, user_id: int, new_password: str,
-                       reset_by: User = None) -> bool:
-        """
-        重置密码（管理员功能）
-        
-        参数:
-            user_id: 用户ID
-            new_password: 新密码
-            reset_by: 重置者（必须是管理员）
+        try:
+            self.validate_required(new_password, "新密码")
             
-        返回:
-            布尔值
-        """
-        # 权限检查
-        if reset_by:
-            self.require_permission(self.PERMISSION_ADMIN, reset_by)
-        elif self.current_user:
-            self.require_permission(self.PERMISSION_ADMIN)
-        
-        user = self.get_user_by_id(user_id)
-        if not user:
-            return False
-        
-        # 验证密码强度
-        if not self._validate_password_strength(new_password):
-            return False
-        
-        user.set_password(new_password)
-        user.updated_at = datetime.now()
-        self.session.commit()
-        
-        return True
-    
-    def deactivate_user(self, user_id: int, deactivated_by: User = None) -> bool:
-        """
-        停用用户
-        
-        参数:
-            user_id: 用户ID
-            deactivated_by: 操作者（必须是管理员）
+            if len(new_password) < config.PASSWORD_MIN_LENGTH:
+                raise ValidationError(
+                    f"密码长度不能少于 {config.PASSWORD_MIN_LENGTH} 个字符",
+                    field="新密码"
+                )
             
-        返回:
-            布尔值
-        """
-        return self.update_user(user_id, deactivated_by, is_active=False)
+            with self.get_session() as session:
+                user = session.query(User).filter_by(id=user_id).first()
+                if not user:
+                    self.log_warning(f"更新密码失败: 用户不存在 ID={user_id}")
+                    return False
+                
+                is_admin = self.has_permission(self.PERMISSION_ADMIN)
+                is_self = self._current_user and self._current_user.id == user_id
+                
+                if not is_admin and is_self:
+                    if not user.check_password(old_password):
+                        raise ValidationError("旧密码错误", field="旧密码")
+                elif not is_admin and not is_self:
+                    raise PermissionError("无权修改其他用户的密码")
+                
+                user.set_password(new_password)
+                user.updated_at = datetime.now()
+                
+                self.log_info(f"用户密码已更新: ID={user_id}")
+                return True
+                
+        except ValidationError as e:
+            self.log_warning(f"更新密码失败: {e.message}")
+            return False
+        except PermissionError as e:
+            self.log_warning(f"更新密码权限不足: {e.message}")
+            return False
+        except Exception as e:
+            self.log_error(f"更新密码失败: ID={user_id}", e)
+            return False
     
-    def activate_user(self, user_id: int, activated_by: User = None) -> bool:
-        """
-        激活用户
-        
-        参数:
-            user_id: 用户ID
-            activated_by: 操作者（必须是管理员）
-            
-        返回:
-            布尔值
-        """
-        return self.update_user(user_id, activated_by, is_active=True)
-    
-    def delete_user(self, user_id: int, deleted_by: User = None) -> bool:
+    @requires_admin
+    def delete_user(self, user_id: int) -> bool:
         """
         删除用户
         
-        注意：通常建议停用用户而不是删除，因为删除会丢失历史数据。
+        需要管理员权限。
+        不能删除自己，不能删除权限级别等于或高于自己的用户。
         
         参数:
             user_id: 用户ID
-            deleted_by: 删除者（必须是超级管理员）
             
         返回:
-            布尔值
+            布尔值，表示是否成功
         """
-        # 权限检查：只有超级管理员可以删除用户
-        if deleted_by:
-            self.require_permission(self.PERMISSION_SUPERADMIN, deleted_by)
-        elif self.current_user:
-            self.require_permission(self.PERMISSION_SUPERADMIN)
-        
-        user = self.get_user_by_id(user_id)
-        if not user:
-            return False
-        
-        # 不能删除自己
-        if deleted_by and deleted_by.id == user_id:
-            return False
-        if self.current_user and self.current_user.id == user_id:
-            return False
-        
         try:
-            self.session.delete(user)
-            self.session.commit()
-            return True
-        except Exception:
-            self.session.rollback()
+            with self.get_session() as session:
+                user = session.query(User).filter_by(id=user_id).first()
+                if not user:
+                    self.log_warning(f"删除用户失败: 用户不存在 ID={user_id}")
+                    return False
+                
+                if self._current_user:
+                    if user.id == self._current_user.id:
+                        raise ValidationError("不能删除自己", field="用户")
+                    
+                    if user.permission_level >= self._current_user.permission_level:
+                        raise ValidationError(
+                            "不能删除权限级别等于或高于自己的用户",
+                            field="用户"
+                        )
+                
+                session.delete(user)
+                self.log_info(f"用户已删除: ID={user_id}")
+                return True
+                
+        except ValidationError as e:
+            self.log_warning(f"删除用户失败: {e.message}")
+            return False
+        except Exception as e:
+            self.log_error(f"删除用户失败: ID={user_id}", e)
             return False
     
-    # ========== 用户统计 ==========
+    # ========== 统计信息 ==========
     
-    def get_user_stats(self) -> Dict[str, Any]:
+    @requires_admin
+    def get_user_statistics(self) -> Dict[str, Any]:
         """
         获取用户统计信息
         
+        需要管理员权限。
+        
         返回:
-            统计信息字典
+            统计字典
         """
-        total_users = self.session.query(User).count()
-        active_users = self.session.query(User).filter_by(is_active=True).count()
-        
-        # 按权限级别统计
-        by_permission = {}
-        for level, name in config.PERMISSION_NAMES.items():
-            count = self.session.query(User).filter(
-                User.permission_level >= level,
-                User.permission_level < level + 10
-            ).count() if level < 99 else self.session.query(User).filter(
-                User.permission_level >= level
-            ).count()
-            
-            if count > 0:
-                by_permission[name] = count
-        
-        return {
-            'total_users': total_users,
-            'active_users': active_users,
-            'inactive_users': total_users - active_users,
-            'by_permission': by_permission
-        }
+        try:
+            with self.get_session() as session:
+                total_users = session.query(func.count(User.id)).scalar() or 0
+                active_users = session.query(func.count(User.id)).filter(
+                    User.is_active == True
+                ).scalar() or 0
+                
+                by_level = {}
+                results = session.query(
+                    User.permission_level,
+                    func.count(User.id)
+                ).group_by(User.permission_level).all()
+                
+                for level, count in results:
+                    by_level[config.get_permission_name(level)] = count
+                
+                return {
+                    'total': total_users,
+                    'active': active_users,
+                    'inactive': total_users - active_users,
+                    'by_level': by_level
+                }
+                
+        except Exception as e:
+            self.log_error("获取用户统计失败", e)
+            return {'total': 0, 'active': 0, 'inactive': 0, 'by_level': {}}
     
-    # ========== 私有方法 ==========
+    # ========== 便捷属性 ==========
     
-    def _validate_password_strength(self, password: str) -> bool:
+    @property
+    def current_user(self) -> Optional[User]:
+        """获取当前登录用户"""
+        return self._current_user
+    
+    @current_user.setter
+    def current_user(self, user: Optional[User]):
+        """设置当前用户（用于登录后恢复状态）"""
+        self._current_user = user
+    
+    def set_current_user(self, user: User):
         """
-        验证密码强度
-        
-        密码要求：
-        - 长度至少8位
-        - 包含字母和数字
+        设置当前用户（用于登录后恢复状态）
         
         参数:
-            password: 密码
-            
-        返回:
-            布尔值，表示是否符合要求
+            user: User对象
         """
-        if not password:
-            return False
-        
-        # 长度检查
-        if len(password) < 6:  # 降低要求，适合练习项目
-            return False
-        
-        # 包含字母和数字（可选）
-        # has_letter = any(c.isalpha() for c in password)
-        # has_digit = any(c.isdigit() for c in password)
-        # if not (has_letter and has_digit):
-        #     return False
-        
-        return True
-    
-    def _create_default_admin(self) -> Optional[User]:
-        """
-        创建默认管理员账户
-        
-        仅在初始化时使用，检查是否已存在管理员。
-        
-        返回:
-            User对象，如果已存在则返回None
-        """
-        # 检查是否已存在管理员
-        admin = self.session.query(User).filter(
-            User.permission_level >= self.PERMISSION_ADMIN
-        ).first()
-        
-        if admin:
-            return None
-        
-        # 创建默认管理员
-        default_config = config.DEFAULT_ADMIN
-        
-        user = User(
-            username=default_config['username'],
-            email=default_config['email'],
-            permission_level=default_config['permission_level'],
-            is_active=True
-        )
-        user.set_password(default_config['password'])
-        
-        self.session.add(user)
-        self.session.commit()
-        
-        return user
+        self._current_user = user

@@ -31,8 +31,9 @@ from datetime import datetime
 from typing import Optional, List
 
 from config import config
-from database.session import init_db, session_scope, get_session
+from database.session import init_db, get_session_factory
 from database.models import User
+from managers.base_manager import PermissionError, ValidationError, DatabaseError
 from managers.auth_manager import AuthManager, PermissionRequiredError
 from managers.book_manager import BookManager
 from managers.category_manager import CategoryManager
@@ -58,7 +59,7 @@ class EBookLibraryCLI:
     def __init__(self):
         """初始化CLI"""
         self.current_user: Optional[User] = None
-        self.session = None
+        self._session_factory = None
         self._managers = {}
     
     def _init_system(self):
@@ -66,14 +67,27 @@ class EBookLibraryCLI:
         print("正在初始化系统...")
         config.ensure_directories()
         init_db()
-        self.session = get_session()
+        self._session_factory = get_session_factory()
         print("系统初始化完成。")
     
     def _get_manager(self, manager_class):
-        """获取管理器实例（懒加载）"""
+        """获取管理器实例（懒加载）
+        
+        当current_user变化时，需要清空_managers重新创建。
+        """
         if manager_class not in self._managers:
-            self._managers[manager_class] = manager_class(self.session)
+            if manager_class == AuthManager:
+                self._managers[manager_class] = manager_class(self._session_factory)
+            else:
+                self._managers[manager_class] = manager_class(
+                    self._session_factory,
+                    self.current_user
+                )
         return self._managers[manager_class]
+    
+    def _clear_managers(self):
+        """清空管理器缓存（登录/登出时调用）"""
+        self._managers = {}
     
     @property
     def auth_manager(self):
@@ -245,6 +259,7 @@ class EBookLibraryCLI:
                 self._do_login()
             elif choice == "2":
                 self.current_user = None
+                self._clear_managers()
                 print("\n已进入访客模式。")
                 self._pause()
                 self.main_menu()
@@ -261,6 +276,7 @@ class EBookLibraryCLI:
         
         if self.auth_manager.login(username, password):
             self.current_user = self.auth_manager.current_user
+            self._clear_managers()
             print(f"\n登录成功！欢迎回来，{self.current_user.username}")
             self._pause()
             self.main_menu()
@@ -323,6 +339,7 @@ class EBookLibraryCLI:
             elif choice == "0":
                 self.auth_manager.logout()
                 self.current_user = None
+                self._clear_managers()
                 print("\n已退出登录。")
                 break
     
@@ -444,7 +461,7 @@ class EBookLibraryCLI:
     def _browse_books(self):
         """浏览书籍列表"""
         page = 1
-        page_size = 10
+        page_size = config.BOOK_LIST_PAGE_SIZE
         
         while True:
             books, total = self.book_manager.search_books(
@@ -835,7 +852,7 @@ class EBookLibraryCLI:
     
     def _view_popular_tags(self):
         """查看热门标签"""
-        tags = self.tag_manager.get_popular_tags(limit=20)
+        tags = self.tag_manager.get_popular_tags(limit=config.POPULAR_TAGS_LIMIT)
         
         print("\n【热门标签】")
         if not tags:
@@ -1018,7 +1035,7 @@ class EBookLibraryCLI:
             return
         
         page = 1
-        page_size = 10
+        page_size = config.SEARCH_PAGE_SIZE
         
         while True:
             results, total = self.search_manager.simple_search(
@@ -1075,7 +1092,7 @@ class EBookLibraryCLI:
         
         # 执行搜索
         page = 1
-        page_size = 10
+        page_size = config.SEARCH_PAGE_SIZE
         
         while True:
             results, total = self.search_manager.advanced_search(
@@ -1139,7 +1156,7 @@ class EBookLibraryCLI:
         """按标签浏览"""
         print("\n【按标签浏览】")
         
-        tags = self.tag_manager.get_popular_tags(limit=20)
+        tags = self.tag_manager.get_popular_tags(limit=config.POPULAR_TAGS_LIMIT)
         if not tags:
             print("暂无标签。")
             self._pause()
@@ -1198,7 +1215,7 @@ class EBookLibraryCLI:
             self._pause()
             return
         
-        recent = self.reading_manager.get_recent_books(self.current_user.id, limit=10)
+        recent = self.reading_manager.get_recent_books(self.current_user.id, limit=config.RECENT_READING_LIMIT)
         
         print("\n【最近阅读】")
         if not recent:
@@ -1655,7 +1672,7 @@ class EBookLibraryCLI:
     
     def _show_tag_stats(self):
         """显示标签统计"""
-        stats = self.stats_manager.get_tag_stats(limit=20)
+        stats = self.stats_manager.get_tag_stats(limit=config.POPULAR_TAGS_LIMIT)
         
         print("\n" + "=" * 50)
         print("【热门标签TOP20】")
@@ -1672,7 +1689,7 @@ class EBookLibraryCLI:
     
     def _show_import_trend(self):
         """显示导入趋势"""
-        trend = self.stats_manager.get_import_trend(days=7)
+        trend = self.stats_manager.get_import_trend(days=config.IMPORT_TREND_DAYS)
         
         print("\n" + "=" * 50)
         print("【近7天导入趋势】")
